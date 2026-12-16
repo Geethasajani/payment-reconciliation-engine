@@ -17,7 +17,7 @@ URL = "/webhooks/razorpay"
 def setup(monkeypatch):
     monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", SECRET)
     c = connect()
-    c.execute("TRUNCATE raw_events RESTART IDENTITY")
+    c.execute("TRUNCATE raw_events RESTART IDENTITY CASCADE")
     c.close()
 
 

@@ -1,0 +1,4 @@
+remittance_ref,awb,order_ref,cod_amount,courier_fee,remittance_date
+UTR9001,AWB1001,ORD-101,1499.00,60.00,2026-12-05
+UTR9001,AWB1002,ORD-102,899.00,60.00,2026-12-05
+UTR9001,AWB1003,ORD-103,2499.00,80.00,2026-12-05

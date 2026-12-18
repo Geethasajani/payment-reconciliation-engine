@@ -7,9 +7,11 @@ from fastapi import FastAPI, HTTPException, Request
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
+from ingest import router as ingest_router
 from ledger import connect
 
 app = FastAPI(title="Reconciliation Engine")
+app.include_router(ingest_router)
 
 
 def verify_signature(body: bytes, signature: str, secret: str) -> bool:

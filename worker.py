@@ -74,10 +74,51 @@ def on_settlement_processed(conn, key, payload):
     post_transaction(conn, key, f"Settlement {settlement['id']}", entries)
 
 
+def on_cash_received(conn, key, payload):
+    amount = positive_int(payload["amount_paise"], "amount_paise")
+    post_transaction(
+        conn, key, f"Cash sale {payload['reference']}",
+        [("Cash", amount, 0), ("Sales revenue", 0, amount)],
+    )
+
+
+def on_upi_received(conn, key, payload):
+    amount = positive_int(payload["amount_paise"], "amount_paise")
+    post_transaction(
+        conn, key, f"UPI payment {payload['reference']}",
+        [("Bank", amount, 0), ("Sales revenue", 0, amount)],
+    )
+
+
+def on_cod_remitted(conn, key, payload):
+    gross = positive_int(payload["cod_amount_paise"], "cod_amount_paise")
+    fee = payload.get("courier_fee_paise", 0)
+    if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0 or fee > gross:
+        raise ValueError(f"courier_fee_paise must be between 0 and the COD amount, got {fee!r}")
+    net = gross - fee
+    entries = []
+    if net:
+        entries.append(("Bank", net, 0))
+    if fee:
+        entries.append(("Courier fees", fee, 0))
+    entries.append(("Sales revenue", 0, gross))
+    post_transaction(conn, key, f"COD remittance {payload['awb']}", entries)
+
+
+def record_only(conn, key, payload):
+    """Kept as evidence for the reconciliation job. Posts nothing to the ledger."""
+    return None
+
+
 HANDLERS = {
     "payment.captured": on_payment_captured,
     "refund.processed": on_refund_processed,
     "settlement.processed": on_settlement_processed,
+    "cash.received": on_cash_received,
+    "upi.received": on_upi_received,
+    "cod.remitted": on_cod_remitted,
+    "bank.gateway_payout": record_only,
+    "bank.unclassified": record_only,
 }
 
 

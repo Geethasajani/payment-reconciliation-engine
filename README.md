@@ -17,16 +17,17 @@ This project automates the intake and keeps a ledger that can be trusted. A reco
 | 1. Ledger | Double-entry ledger in PostgreSQL. Amounts are integer paise, entries must balance, and posting is idempotent. | Done |
 | 2. Webhook endpoint | FastAPI endpoint with HMAC-SHA256 signature verification. Saves the raw event and ignores duplicates. | Done |
 | 3. Worker | Turns saved events into ledger entries, with retries and exponential backoff, a dead-letter table, and handling for events that arrive before their parent. | Done |
-| 4. Other sources | Bank statement CSV, COD remittance report, cash entry | Planned |
+| 4. Other sources | Bank statement CSV, COD remittance CSV and cash entry endpoints. Each source is converted into the same event format and flows through the same worker and ledger. | Done |
 | 5. Reconciliation job | Flags unsettled payments, amount mismatches, missing COD remittances | Planned |
 | 6. Dashboard | React view of mismatches and the ledger | Planned |
 
 ## How it works
 
 ```
-Razorpay webhook --> POST /webhooks/razorpay --> raw_events table --> worker --> ledger
-                     (verify signature,          (UNIQUE event id,   (retries,   (balanced
-                      save, reply 200 fast)       duplicates ignored) DLQ)        entries)
+Razorpay webhook --> POST /webhooks/razorpay --+
+Bank statement CSV --> POST /ingest/bank-statement --+--> raw_events --> worker --> ledger
+COD report CSV --> POST /ingest/cod-report ----------+    (UNIQUE id,    (retries,   (balanced
+Cash sale --> POST /ingest/cash ----------------------+     dedup)        DLQ)        entries)
 ```
 
 Key design decisions:
@@ -37,11 +38,14 @@ Key design decisions:
 - **Every ledger transaction is all-or-nothing.** Debits must equal credits, and a failure part-way rolls the whole transaction back.
 - **Out-of-order events wait.** A refund that arrives before its payment is parked as `waiting` and retried. If the payment never arrives, it ends in the dead-letter table.
 - **Failures retry with backoff** (1s, 5s, 30s, 2min, 10min), then go to a dead-letter table for a human to inspect.
+- **Every source becomes the same event format.** Small adapters (`adapters.py`) turn CSV rows into events, so the worker and ledger do not care where money came from. Re-uploading a file, or uploading overlapping bank statements, cannot double-count a row.
+- **CSV imports are all-or-nothing.** If any row is invalid, nothing is saved and the response lists every bad line, so the file can be fixed and re-uploaded.
+- **CSV amounts are parsed with `Decimal`**, so `1,250.50` becomes exactly 125050 paise.
 - **Workers can run in parallel.** Events are claimed with `SELECT ... FOR UPDATE SKIP LOCKED`.
 
 ## Tests
 
-`pytest` runs 24 tests, including:
+`pytest` runs 59 tests, including:
 
 - unbalanced, float and negative-amount entries are rejected and leave nothing saved
 - the same event replayed 10 times leaves the ledger unchanged
@@ -51,6 +55,10 @@ Key design decisions:
 - a broken event is retried with backoff and then dead-lettered
 - shuffled payments, a refund and a settlement end in the same ledger as a clean run
 - two workers running at the same time process 40 events with no event handled twice
+- the same bank statement, COD report or cash sale submitted twice is stored once
+- overlapping bank statements do not double-count rows
+- a CSV with one bad row is rejected completely, with the line number reported
+- bank, COD and cash data together produce a balanced ledger with the expected totals
 
 A load test with `many_webhooks.py` sends 36 unique events twice, in shuffled order. After the worker finishes, the ledger matches the expected totals to the paisa.
 
@@ -63,6 +71,7 @@ Requires Python 3.12+ and PostgreSQL.
 psql -U postgres -d recon -f schema.sql
 psql -U postgres -d recon -f schema_phase2.sql
 psql -U postgres -d recon -f schema_phase3.sql
+psql -U postgres -d recon -f schema_phase4.sql
 
 # 2. Install dependencies
 python -m venv venv
@@ -87,20 +96,28 @@ python worker.py --once             # process them; run again after ~6 seconds f
 
 The `many_webhooks.py` script prints the ledger totals to expect, so you can compare them with the worker's output.
 
+To try the other sources, start the server and run `python upload_samples.py`. It uploads the files in `samples/` (each twice, to show deduplication) and a cash sale, then `python worker.py --once` posts them to the ledger.
+
 ## Project layout
 
 | File | Purpose |
 |---|---|
-| `schema.sql`, `schema_phase2.sql`, `schema_phase3.sql` | Database tables, applied in order |
+| `schema.sql`, `schema_phase2.sql`, `schema_phase3.sql`, `schema_phase4.sql` | Database tables, applied in order |
 | `ledger.py` | `post_transaction`: validates, posts and deduplicates ledger entries |
-| `main.py` | FastAPI webhook endpoint |
+| `main.py` | FastAPI app and Razorpay webhook endpoint |
+| `adapters.py` | Parses bank and COD CSV files into events (pure functions, no database) |
+| `ingest.py` | Endpoints for CSV uploads and cash sales |
 | `worker.py` | Event processing, retries, backoff, dead letters |
 | `send_fake_webhook.py`, `many_webhooks.py` | Send signed test webhooks to the local server |
+| `upload_samples.py`, `samples/` | Demo: uploads sample CSV files |
 | `test_*.py` | Test suite |
 
 ## Limitations and roadmap
 
-- Only Razorpay-style events are handled so far. Real Razorpay payloads have more fields (tax, method, notes) than this project reads.
+- The `/ingest/*` endpoints have no authentication yet. A real deployment needs an API key or login.
+- Bank statement formats differ by bank. The CSV columns and the narration rules that tell UPI payments from gateway payouts are simple assumptions, and each bank needs its own adapter. Bank debits are skipped for now.
+- A COD report row is treated as a delivered, collected and remitted order. Matching it to the original order and shipment comes with the reconciliation job.
+- Only Razorpay-style gateway events are handled so far. Real Razorpay payloads have more fields (tax, method, notes) than this project reads.
 - Settlements are recorded as a single net amount plus fees. Matching a settlement back to the individual payments it covers is the job of the reconciliation phase.
 - The ledger is append-only by convention, but nothing yet stops someone from editing rows directly in the database.
-- Next: bank statement and COD report adapters, the reconciliation job, and a dashboard.
+- Next: the reconciliation job (orders vs payments vs settlements vs bank), then a dashboard.

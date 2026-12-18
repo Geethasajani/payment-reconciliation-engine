@@ -8,7 +8,7 @@ A backend for small Indian sellers who get paid through UPI, Razorpay, cash and 
 
 A small seller has three records of the same sale that rarely agree: the **order**, the **payment**, and the **settlement** that finally reaches the bank (minus fees, refunds and chargebacks). Today this is matched by hand in Excel, and money goes missing without anyone noticing.
 
-This project automates the intake and keeps a ledger that can be trusted. A reconciliation job that flags mismatches is planned (see Roadmap).
+This project automates the intake, keeps a ledger that can be trusted, and runs a **reconciliation job** that compares orders, payments, settlements and the bank statement, then lists exactly what needs attention.
 
 ## What works today
 
@@ -18,7 +18,7 @@ This project automates the intake and keeps a ledger that can be trusted. A reco
 | 2. Webhook endpoint | FastAPI endpoint with HMAC-SHA256 signature verification. Saves the raw event and ignores duplicates. | Done |
 | 3. Worker | Turns saved events into ledger entries, with retries and exponential backoff, a dead-letter table, and handling for events that arrive before their parent. | Done |
 | 4. Other sources | Bank statement CSV, COD remittance CSV and cash entry endpoints. Each source is converted into the same event format and flows through the same worker and ledger. | Done |
-| 5. Reconciliation job | Flags unsettled payments, amount mismatches, missing COD remittances | Planned |
+| 5. Reconciliation job | Matches orders to payments, settlements and the bank statement, and records every problem found. Safe to run repeatedly. | Done |
 | 6. Dashboard | React view of mismatches and the ledger | Planned |
 
 ## How it works
@@ -43,9 +43,25 @@ Key design decisions:
 - **CSV amounts are parsed with `Decimal`**, so `1,250.50` becomes exactly 125050 paise.
 - **Workers can run in parallel.** Events are claimed with `SELECT ... FOR UPDATE SKIP LOCKED`.
 
+## What the reconciliation job finds
+
+| Problem | Meaning |
+|---|---|
+| `MISSING_PAYMENT` | An order has no matching payment after a grace period |
+| `COD_NOT_REMITTED` | A COD order was never paid out by the courier |
+| `AMOUNT_MISMATCH` | The money received for an order is not the order amount |
+| `DUPLICATE_PAYMENT` | More money than the order amount arrived, in several payments |
+| `UNSETTLED_PAYMENT` | A captured payment is in no settlement after a few days |
+| `SETTLEMENT_MISMATCH` | A settlement's payout does not equal its payments minus refunds |
+| `PAYOUT_NOT_IN_BANK` | A settlement was paid, but the bank statement has no matching credit |
+
+The job is **idempotent**: running it again does not create duplicates. A problem that disappears (for example, the late payment finally arrives) is marked `resolved` automatically, and a problem someone marked `ignored` stays ignored. Orders are matched to payments by `order_ref` for Razorpay, cash and COD, and by exact amount within a date window for UPI.
+
+Run it with `python reconcile.py`, or call `POST /reconcile` and `GET /mismatches?status=open`.
+
 ## Tests
 
-`pytest` runs 59 tests, including:
+`pytest` runs 77 tests, including:
 
 - unbalanced, float and negative-amount entries are rejected and leave nothing saved
 - the same event replayed 10 times leaves the ledger unchanged
@@ -59,6 +75,9 @@ Key design decisions:
 - overlapping bank statements do not double-count rows
 - a CSV with one bad row is rejected completely, with the line number reported
 - bank, COD and cash data together produce a balanced ledger with the expected totals
+- a made-up shop with 10 orders produces exactly the 8 expected problems
+- running the reconciliation twice creates no duplicates, and a problem resolves itself once the missing money arrives
+- one UPI credit can only pay one order
 
 A load test with `many_webhooks.py` sends 36 unique events twice, in shuffled order. After the worker finishes, the ledger matches the expected totals to the paisa.
 
@@ -72,6 +91,7 @@ psql -U postgres -d recon -f schema.sql
 psql -U postgres -d recon -f schema_phase2.sql
 psql -U postgres -d recon -f schema_phase3.sql
 psql -U postgres -d recon -f schema_phase4.sql
+psql -U postgres -d recon -f schema_phase5.sql
 
 # 2. Install dependencies
 python -m venv venv
@@ -96,19 +116,23 @@ python worker.py --once             # process them; run again after ~6 seconds f
 
 The `many_webhooks.py` script prints the ledger totals to expect, so you can compare them with the worker's output.
 
+To see the reconciliation job on a made-up shop (this empties the database, so use a practice one): `python seed_demo.py --yes`.
+
 To try the other sources, start the server and run `python upload_samples.py`. It uploads the files in `samples/` (each twice, to show deduplication) and a cash sale, then `python worker.py --once` posts them to the ledger.
 
 ## Project layout
 
 | File | Purpose |
 |---|---|
-| `schema.sql`, `schema_phase2.sql`, `schema_phase3.sql`, `schema_phase4.sql` | Database tables, applied in order |
+| `schema.sql` to `schema_phase5.sql` | Database tables, applied in order |
 | `ledger.py` | `post_transaction`: validates, posts and deduplicates ledger entries |
 | `main.py` | FastAPI app and Razorpay webhook endpoint |
 | `adapters.py` | Parses bank and COD CSV files into events (pure functions, no database) |
 | `ingest.py` | Endpoints for CSV uploads and cash sales |
 | `worker.py` | Event processing, retries, backoff, dead letters |
 | `send_fake_webhook.py`, `many_webhooks.py` | Send signed test webhooks to the local server |
+| `reconcile.py` | The reconciliation job and its report |
+| `demo_data.py`, `seed_demo.py` | A made-up shop with deliberate problems, for the demo and tests |
 | `upload_samples.py`, `samples/` | Demo: uploads sample CSV files |
 | `test_*.py` | Test suite |
 
@@ -116,8 +140,11 @@ To try the other sources, start the server and run `python upload_samples.py`. I
 
 - The `/ingest/*` endpoints have no authentication yet. A real deployment needs an API key or login.
 - Bank statement formats differ by bank. The CSV columns and the narration rules that tell UPI payments from gateway payouts are simple assumptions, and each bank needs its own adapter. Bank debits are skipped for now.
-- A COD report row is treated as a delivered, collected and remitted order. Matching it to the original order and shipment comes with the reconciliation job.
+- Matching a settlement to the payments it covers needs a settlement report that lists payment ids. Razorpay's settlement webhook alone does not, so the project expects `payment_ids` and `refund_ids` in the settlement event.
+- UPI payments are matched to orders by exact amount and date window, one credit per order. Two orders with the same amount close together can be matched the wrong way round, and a customer who pays the wrong amount shows up as a missing payment.
+- Dates use when an event was received, not when the gateway or bank processed it.
+- Refunds that are missing from a settlement are not checked yet.
 - Only Razorpay-style gateway events are handled so far. Real Razorpay payloads have more fields (tax, method, notes) than this project reads.
 - Settlements are recorded as a single net amount plus fees. Matching a settlement back to the individual payments it covers is the job of the reconciliation phase.
 - The ledger is append-only by convention, but nothing yet stops someone from editing rows directly in the database.
-- Next: the reconciliation job (orders vs payments vs settlements vs bank), then a dashboard.
+- Next: a dashboard to see and mark off problems.

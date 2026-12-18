@@ -6,7 +6,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from adapters import ParseResult, parse_bank_csv, parse_cod_csv
+from adapters import ParseResult, parse_bank_csv, parse_cod_csv, parse_orders_csv
 from ledger import connect
 
 router = APIRouter(prefix="/ingest")
@@ -84,4 +84,50 @@ async def ingest_cod_report(request: Request):
     result = parse_cod_csv(decode_csv(await request.body()))
     require_clean(result)
     new, duplicate = await run_in_threadpool(store_events, "cod_csv", result.events)
+    return {"new": new, "duplicate": duplicate}
+
+
+class OrderConflicts(Exception):
+    pass
+
+
+def store_orders(rows):
+    """Save orders. Same order again is a duplicate; different details are a conflict."""
+    new = duplicate = 0
+    conflicts = []
+    with connect() as conn:
+        with conn.transaction():
+            for ref, amount, method, day in rows:
+                inserted = conn.execute(
+                    """
+                    INSERT INTO orders (order_ref, amount_paise, method, ordered_on)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (order_ref) DO NOTHING
+                    RETURNING id
+                    """,
+                    (ref, amount, method, day),
+                ).fetchone()
+                if inserted is not None:
+                    new += 1
+                    continue
+                existing = conn.execute(
+                    "SELECT amount_paise, method, ordered_on FROM orders WHERE order_ref = %s", (ref,)
+                ).fetchone()
+                if existing == (amount, method, date_type.fromisoformat(day)):
+                    duplicate += 1
+                else:
+                    conflicts.append(f"{ref}: already exists with different details")
+            if conflicts:
+                raise OrderConflicts(conflicts)
+    return new, duplicate
+
+
+@router.post("/orders")
+async def ingest_orders(request: Request):
+    result = parse_orders_csv(decode_csv(await request.body()))
+    require_clean(result)
+    try:
+        new, duplicate = await run_in_threadpool(store_orders, result.events)
+    except OrderConflicts as e:
+        raise HTTPException(status_code=422, detail={"errors": e.args[0]})
     return {"new": new, "duplicate": duplicate}

@@ -6,6 +6,8 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 BANK_COLUMNS = ["date", "narration", "reference", "debit", "credit"]
+ORDER_COLUMNS = ["order_ref", "amount", "method", "date"]
+ORDER_METHODS = {"razorpay", "upi", "cash", "cod"}
 COD_COLUMNS = ["remittance_ref", "awb", "order_ref", "cod_amount", "courier_fee", "remittance_date"]
 
 
@@ -158,4 +160,38 @@ def parse_cod_csv(text):
             "order_ref": cell(row, "order_ref"), "date": date,
             "cod_amount_paise": gross, "courier_fee_paise": fee,
         }))
+    return result
+
+
+def parse_orders_csv(text):
+    """Events here are plain tuples: (order_ref, amount_paise, method, iso_date)."""
+    result = ParseResult()
+    try:
+        reader = read_rows(text, ORDER_COLUMNS)
+    except ValueError as e:
+        result.errors.append(str(e))
+        return result
+
+    seen = set()
+    for row in reader:
+        line = reader.line_num
+        try:
+            ref = cell(row, "order_ref")
+            if not ref:
+                raise RowError("order_ref is required")
+            amount = to_paise(cell(row, "amount"))
+            if amount <= 0:
+                raise RowError("amount must be more than zero")
+            method = cell(row, "method").lower()
+            if method not in ORDER_METHODS:
+                raise RowError(f"method must be one of: {', '.join(sorted(ORDER_METHODS))}")
+            day = parse_date(cell(row, "date"))
+        except RowError as e:
+            result.errors.append(f"line {line}: {e}")
+            continue
+        if ref in seen:
+            result.errors.append(f"line {line}: order {ref} appears twice in the file")
+            continue
+        seen.add(ref)
+        result.events.append((ref, amount, method, day))
     return result

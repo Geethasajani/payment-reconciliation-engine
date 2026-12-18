@@ -3,12 +3,15 @@ import hmac
 import json
 import os
 
+from datetime import date
+
 from fastapi import FastAPI, HTTPException, Request
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
 from ingest import router as ingest_router
 from ledger import connect
+from reconcile import run_reconciliation
 
 app = FastAPI(title="Reconciliation Engine")
 app.include_router(ingest_router)
@@ -64,3 +67,36 @@ async def razorpay_webhook(request: Request):
         store_event, "razorpay", event_id, payload.get("event"), payload
     )
     return {"status": "received" if is_new else "duplicate"}
+
+
+def _reconcile(as_of):
+    with connect() as conn:
+        return run_reconciliation(conn, as_of=as_of)
+
+
+@app.post("/reconcile")
+async def reconcile(as_of: date | None = None):
+    return await run_in_threadpool(_reconcile, as_of)
+
+
+def _list_mismatches(status):
+    with connect() as conn:
+        cur = conn.execute(
+            """
+            SELECT id, type, subject_key, order_ref, expected_paise, actual_paise, details,
+                   status, first_seen_at, last_seen_at, resolved_at
+            FROM mismatches
+            WHERE (%s::text IS NULL OR status = %s)
+            ORDER BY id
+            """,
+            (status, status),
+        )
+        columns = [c.name for c in cur.description]
+        return [dict(zip(columns, row)) for row in cur.fetchall()]
+
+
+@app.get("/mismatches")
+async def mismatches(status: str | None = None):
+    if status not in (None, "open", "resolved", "ignored"):
+        raise HTTPException(status_code=422, detail="status must be open, resolved or ignored")
+    return await run_in_threadpool(_list_mismatches, status)

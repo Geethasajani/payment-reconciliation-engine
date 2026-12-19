@@ -2,7 +2,7 @@ import csv
 import hashlib
 import io
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 BANK_COLUMNS = ["date", "narration", "reference", "debit", "credit"]
@@ -164,7 +164,7 @@ def parse_cod_csv(text):
 
 
 def parse_orders_csv(text):
-    """Events here are plain tuples: (order_ref, amount_paise, method, iso_date)."""
+    """Events here are plain tuples: (order_ref, amount_paise, method, iso_date, razorpay_order_id or None)."""
     result = ParseResult()
     try:
         reader = read_rows(text, ORDER_COLUMNS)
@@ -193,5 +193,105 @@ def parse_orders_csv(text):
             result.errors.append(f"line {line}: order {ref} appears twice in the file")
             continue
         seen.add(ref)
-        result.events.append((ref, amount, method, day))
+        rzp = cell(row, "razorpay_order_id") or None
+        result.events.append((ref, amount, method, day, rzp))
+    return result
+
+
+SETTLEMENT_COLUMNS = ["entity_id", "type", "debit", "credit", "amount", "settlement_id", "settled_at"]
+
+
+def parse_settled_date(text):
+    """Accepts a Unix timestamp (as in Razorpay's API) or a date / date-time written out."""
+    text = (text or "").strip()
+    if text.isdigit() and len(text) >= 9:
+        ist = timezone(timedelta(hours=5, minutes=30))
+        return datetime.fromtimestamp(int(text), tz=ist).date().isoformat()
+    return parse_date(text.replace("T", " ").split(" ")[0])
+
+
+def parse_settlement_report_csv(text, amounts_in="rupees"):
+    """Turns a Razorpay settlement reconciliation report into one settlement event per settlement.
+
+    Amounts are rupees (like a downloaded spreadsheet) or paise (like the API).
+    Only payment and refund rows are supported; any other row type is reported as an error.
+    """
+    result = ParseResult()
+    try:
+        reader = read_rows(text, SETTLEMENT_COLUMNS)
+    except ValueError as e:
+        result.errors.append(str(e))
+        return result
+
+    def money(value):
+        if amounts_in == "paise":
+            cleaned = (value or "").strip()
+            if cleaned == "":
+                return 0
+            if not cleaned.isdigit():
+                raise RowError(f"'{value}' is not a whole number of paise")
+            return int(cleaned)
+        return optional_paise(value)
+
+    groups = {}
+    seen = set()
+    for row in reader:
+        line = reader.line_num
+        try:
+            settlement_id = cell(row, "settlement_id")
+            entity_id = cell(row, "entity_id")
+            kind = cell(row, "type").lower()
+            if not settlement_id or not entity_id:
+                raise RowError("settlement_id and entity_id are required")
+            if kind not in ("payment", "refund"):
+                raise RowError(f"row type '{kind}' is not supported yet (only payment and refund)")
+            amount, credit, debit = money(cell(row, "amount")), money(cell(row, "credit")), money(cell(row, "debit"))
+            if amount <= 0:
+                raise RowError("amount must be more than zero")
+            if kind == "payment" and (credit <= 0 or credit > amount):
+                raise RowError("a payment's credit must be more than zero and not above its amount")
+            if kind == "refund" and debit != amount:
+                raise RowError("a refund's debit must equal its amount")
+            settled_on = parse_settled_date(cell(row, "settled_at"))
+        except RowError as e:
+            result.errors.append(f"line {line}: {e}")
+            continue
+
+        if (settlement_id, entity_id) in seen:
+            result.errors.append(f"line {line}: {entity_id} appears twice in settlement {settlement_id}")
+            continue
+        seen.add((settlement_id, entity_id))
+        group = groups.setdefault(settlement_id, {
+            "utr": cell(row, "settlement_utr") or None, "settled_on": settled_on, "items": []})
+        group["items"].append({
+            "entity_id": entity_id, "kind": kind, "amount_paise": amount,
+            "credit_paise": credit if kind == "payment" else 0,
+            "debit_paise": debit if kind == "refund" else 0,
+            "order_ref": cell(row, "order_id") or None,
+            "order_receipt": cell(row, "order_receipt") or None,
+        })
+
+    if result.errors:
+        return result
+
+    for settlement_id, g in groups.items():
+        items = g["items"]
+        payments = [i for i in items if i["kind"] == "payment"]
+        refunds = [i for i in items if i["kind"] == "refund"]
+        net = sum(i["credit_paise"] for i in payments) - sum(i["debit_paise"] for i in refunds)
+        fees = sum(i["amount_paise"] - i["credit_paise"] for i in payments)
+        if net <= 0:
+            result.errors.append(f"settlement {settlement_id}: the payout works out to zero or less")
+            continue
+        result.events.append((settlement_id, "settlement.processed", {
+            "event": "settlement.processed",
+            "event_source": "settlement_report",
+            "payload": {"settlement": {"entity": {
+                "id": settlement_id, "amount": net, "fees": fees,
+                "utr": g["utr"], "settled_on": g["settled_on"],
+                "payment_ids": [i["entity_id"] for i in payments],
+                "refund_ids": [i["entity_id"] for i in refunds],
+                "items": items,
+            }}},
+        }))
     return result

@@ -7,7 +7,7 @@ from ledger import connect
 
 TYPES = [
     "MISSING_PAYMENT", "COD_NOT_REMITTED", "AMOUNT_MISMATCH", "DUPLICATE_PAYMENT",
-    "UNSETTLED_PAYMENT", "SETTLEMENT_MISMATCH", "PAYOUT_NOT_IN_BANK",
+    "UNSETTLED_PAYMENT", "SETTLEMENT_MISMATCH", "PAYOUT_NOT_IN_BANK", "PAYOUT_AMOUNT_MISMATCH",
 ]
 
 
@@ -21,6 +21,7 @@ class Order:
     amount: int
     method: str
     day: date
+    razorpay_order_id: str | None = None
 
 
 @dataclass
@@ -43,14 +44,19 @@ class Settlement:
     net: int
     fees: int
     day: date
+    utr: str | None
     payment_ids: list | None
     refund_ids: list
+    item_amounts: dict = field(default_factory=dict)
 
 
 @dataclass
 class Credit:
     amount: int
     day: date
+    kind: str = ""
+    reference: str = ""
+    narration: str = ""
 
 
 @dataclass
@@ -73,16 +79,19 @@ class Data:
     settlements: list = field(default_factory=list)
     cash_by_order: dict = field(default_factory=lambda: defaultdict(list))
     cod_by_order: dict = field(default_factory=lambda: defaultdict(list))
+    payments_by_receipt: dict = field(default_factory=lambda: defaultdict(list))
+    bank_credits: list = field(default_factory=list)
     upi_credits: list = field(default_factory=list)
     gateway_payouts: list = field(default_factory=list)
 
 
 def load_data(conn):
     d = Data()
-    for ref, amount, method, day in conn.execute(
-        "SELECT order_ref, amount_paise, method, ordered_on FROM orders ORDER BY ordered_on, order_ref"
+    for ref, amount, method, day, rzp in conn.execute(
+        "SELECT order_ref, amount_paise, method, ordered_on, razorpay_order_id "
+        "FROM orders ORDER BY ordered_on, order_ref"
     ):
-        d.orders.append(Order(ref, amount, method, day))
+        d.orders.append(Order(ref, amount, method, day, rzp))
 
     for external_id, order_ref, amount, created in conn.execute(
         "SELECT external_id, order_ref, amount_paise, created_at FROM payments ORDER BY id"
@@ -93,6 +102,7 @@ def load_data(conn):
         if order_ref:
             d.payments_by_order[order_ref].append(p)
 
+    webhook_lists = {}
     rows = conn.execute(
         "SELECT event_type, payload, received_at FROM raw_events WHERE status = 'processed' ORDER BY id"
     ).fetchall()
@@ -102,30 +112,56 @@ def load_data(conn):
             d.refunds[e["id"]] = Refund(e["id"], e["amount"])
         elif event_type == "settlement.processed":
             e = payload["payload"]["settlement"]["entity"]
-            d.settlements.append(Settlement(
-                e["id"], e["amount"], e.get("fees", 0), received_at.date(),
-                e.get("payment_ids"), e.get("refund_ids") or []))
+            webhook_lists.setdefault(e["id"], (e.get("payment_ids"), e.get("refund_ids") or []))
         elif event_type == "cash.received" and payload.get("order_ref"):
             d.cash_by_order[payload["order_ref"]].append(payload["amount_paise"])
         elif event_type == "cod.remitted" and payload.get("order_ref"):
             d.cod_by_order[payload["order_ref"]].append(payload["cod_amount_paise"])
-        elif event_type == "upi.received":
-            d.upi_credits.append(Credit(payload["amount_paise"], date.fromisoformat(payload["date"])))
-        elif event_type == "bank.gateway_payout":
-            d.gateway_payouts.append(Credit(payload["amount_paise"], date.fromisoformat(payload["date"])))
+        elif event_type in ("upi.received", "bank.gateway_payout", "bank.unclassified"):
+            d.bank_credits.append(Credit(
+                payload["amount_paise"], date.fromisoformat(payload["date"]), event_type,
+                payload.get("reference") or "", payload.get("narration") or ""))
 
-    d.upi_credits.sort(key=lambda c: c.day)
-    d.gateway_payouts.sort(key=lambda c: c.day)
-    d.settlements.sort(key=lambda s: s.day)
+    d.bank_credits.sort(key=lambda c: c.day)
+    d.upi_credits = [c for c in d.bank_credits if c.kind == "upi.received"]
+    d.gateway_payouts = [c for c in d.bank_credits if c.kind == "bank.gateway_payout"]
+
+    items_by_settlement = defaultdict(list)
+    for settlement_id, entity_id, kind, amount, receipt in conn.execute(
+        "SELECT settlement_id, entity_id, kind, amount_paise, order_receipt FROM settlement_items ORDER BY id"
+    ):
+        items_by_settlement[settlement_id].append((entity_id, kind, amount))
+        if kind == "payment" and receipt and entity_id in d.payments_by_id:
+            d.payments_by_receipt[receipt].append(d.payments_by_id[entity_id])
+
+    for settlement_id, utr, settled_on, net, fees in conn.execute(
+        "SELECT settlement_id, utr, settled_on, net_paise, fees_paise FROM settlements ORDER BY settled_on, id"
+    ):
+        items = items_by_settlement.get(settlement_id, [])
+        if items:
+            payment_ids = [i[0] for i in items if i[1] == "payment"]
+            refund_ids = [i[0] for i in items if i[1] == "refund"]
+            item_amounts = {i[0]: i[2] for i in items}
+        else:
+            payment_ids, refund_ids = webhook_lists.get(settlement_id, (None, []))
+            item_amounts = {}
+        d.settlements.append(Settlement(
+            settlement_id, net, fees, settled_on, utr, payment_ids, refund_ids, item_amounts))
     return d
 
 
-def check_orders(d, as_of, grace_days, cod_days, upi_window_days):
+def check_orders(d, as_of, grace_days, cod_days, upi_window_days, claimed=frozenset()):
     findings = []
     used_upi = set()
     for o in d.orders:
         if o.method == "razorpay":
-            paid = [p.amount for p in d.payments_by_order.get(o.ref, [])]
+            candidates = {}
+            for key in (o.ref, o.razorpay_order_id):
+                for p in d.payments_by_order.get(key, []) if key else []:
+                    candidates[p.external_id] = p
+            for p in d.payments_by_receipt.get(o.ref, []):
+                candidates[p.external_id] = p
+            paid = [p.amount for p in candidates.values()]
         elif o.method == "cash":
             paid = list(d.cash_by_order.get(o.ref, []))
         elif o.method == "cod":
@@ -133,7 +169,7 @@ def check_orders(d, as_of, grace_days, cod_days, upi_window_days):
         else:
             paid = []
             for i, credit in enumerate(d.upi_credits):
-                if i in used_upi or credit.amount != o.amount:
+                if i in used_upi or id(credit) in claimed or credit.amount != o.amount:
                     continue
                 if 0 <= (credit.day - o.day).days <= upi_window_days:
                     used_upi.add(i)
@@ -194,35 +230,66 @@ def check_settlements(d):
                 unknown.append(rid)
             else:
                 expected -= r.amount
+        differing = []
+        for pid in s.payment_ids:
+            p = d.payments_by_id.get(pid)
+            if p is not None and pid in s.item_amounts and s.item_amounts[pid] != p.amount:
+                differing.append(f"{pid} captured {rs(p.amount)} but the report says {rs(s.item_amounts[pid])}")
         actual = s.net + s.fees
-        if expected != actual or unknown:
+        if expected != actual or unknown or differing:
             note = f"Settlement {s.external_id} covers {rs(expected)} of payments less refunds but pays out {rs(actual)} including fees"
             if unknown:
                 note += f"; unknown ids: {', '.join(unknown)}"
+            if differing:
+                note += f"; {'; '.join(differing)}"
             findings.append(Finding("SETTLEMENT_MISMATCH", f"settlement:{s.external_id}", None, expected, actual, note))
     return findings
 
 
-def check_bank_payouts(d, as_of, bank_window_days):
+def match_payouts(d, as_of, bank_window_days):
+    """Match each settlement to a bank credit. Returns (findings, claimed bank credits)."""
     findings = []
-    used = set()
+    claimed = set()
+
+    def claim(settlement, credit):
+        claimed.add(id(credit))
+        if credit.amount != settlement.net:
+            findings.append(Finding(
+                "PAYOUT_AMOUNT_MISMATCH", f"settlement:{settlement.external_id}", None, settlement.net, credit.amount,
+                f"Bank credit {credit.reference or credit.narration} for settlement {settlement.external_id} "
+                f"is {rs(credit.amount)}, expected {rs(settlement.net)}"))
+
+    leftovers = []
     for s in d.settlements:
         match = None
-        for i, b in enumerate(d.gateway_payouts):
-            if i in used or b.amount != s.net:
+        if s.utr:
+            needle = s.utr.lower()
+            for c in d.bank_credits:
+                if id(c) not in claimed and (needle in c.reference.lower() or needle in c.narration.lower()):
+                    match = c
+                    break
+        if match is not None:
+            claim(s, match)
+        else:
+            leftovers.append(s)
+
+    for s in leftovers:
+        match = None
+        for c in d.gateway_payouts:
+            if id(c) in claimed or c.amount != s.net:
                 continue
-            if -1 <= (b.day - s.day).days <= bank_window_days:
-                match = i
+            if -1 <= (c.day - s.day).days <= bank_window_days:
+                match = c
                 break
         if match is not None:
-            used.add(match)
+            claimed.add(id(match))
             continue
         age = (as_of - s.day).days
         if age >= bank_window_days:
             findings.append(Finding(
                 "PAYOUT_NOT_IN_BANK", f"settlement:{s.external_id}", None, s.net, 0,
                 f"Settlement {s.external_id} of {rs(s.net)} is not in the bank statement {age} days later"))
-    return findings
+    return findings, claimed
 
 
 def save_findings(conn, findings):
@@ -261,11 +328,12 @@ def run_reconciliation(conn, as_of=None, grace_days=3, cod_days=14, settle_days=
     as_of = as_of or date.today()
     with conn.transaction():
         d = load_data(conn)
+        payout_findings, claimed = match_payouts(d, as_of, bank_window_days)
         findings = []
-        findings += check_orders(d, as_of, grace_days, cod_days, upi_window_days)
+        findings += check_orders(d, as_of, grace_days, cod_days, upi_window_days, claimed)
         findings += check_unsettled_payments(d, as_of, settle_days)
         findings += check_settlements(d)
-        findings += check_bank_payouts(d, as_of, bank_window_days)
+        findings += payout_findings
         new, resolved = save_findings(conn, findings)
         by_type = {t: 0 for t in TYPES}
         for t, n in conn.execute("SELECT type, COUNT(*) FROM mismatches WHERE status = 'open' GROUP BY type"):

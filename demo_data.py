@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from psycopg.types.json import Jsonb
 
 import worker
+from adapters import parse_settlement_report_csv
 
 DEMO_AS_OF = date(2026, 12, 20)
 
@@ -84,10 +85,32 @@ EXPECTED_PROBLEMS = {
 }
 
 
-def load_demo(conn):
+# A second batch, delivered as a Razorpay settlement report (CSV) instead of a webhook.
+REPORT_ORDERS = [
+    ("ORD-11", 100000, "razorpay", "2026-12-09", "order_RZP11"),
+    ("ORD-12", 50000, "razorpay", "2026-12-09", None),
+]
+
+REPORT_CSV = """entity_id,type,debit,credit,amount,fee,tax,settled_at,settlement_id,settlement_utr,order_id,order_receipt
+pay_11,payment,0,980.00,1000.00,20.00,0,2026-12-12,setl_3,UTR77001,order_RZP11,
+pay_12,payment,0,490.00,500.00,10.00,0,2026-12-12,setl_3,UTR77001,order_RZP12,ORD-12
+"""
+
+REPORT_EVENTS = [
+    payment("evt_p11", "pay_11", 100000, "order_RZP11", at((12, 9))),
+    payment("evt_p12", "pay_12", 50000, "order_RZP12", at((12, 9), 11)),
+    ("bank_csv", "bank-3", "bank.unclassified", {
+        "event": "bank.unclassified", "date": "2026-12-13", "reference": "REF0099",
+        "narration": "IMPS/UTR77001/PAYOUT", "amount_paise": 146000}, at((12, 13))),
+]
+
+EXPECTED_REPORT_PROBLEMS = EXPECTED_PROBLEMS | {("PAYOUT_AMOUNT_MISMATCH", "settlement:setl_3")}
+
+
+def load_demo(conn, with_report=False):
     """Empties the project's tables, then loads the demo shop and posts it to the ledger."""
     conn.execute(
-        "TRUNCATE mismatches, orders, dead_letters, raw_events, payments, "
+        "TRUNCATE settlement_items, settlements, mismatches, orders, dead_letters, raw_events, payments, "
         "ledger_entries, ledger_transactions RESTART IDENTITY CASCADE"
     )
     for ref, amount, method, day in ORDERS:
@@ -95,14 +118,25 @@ def load_demo(conn):
             "INSERT INTO orders (order_ref, amount_paise, method, ordered_on) VALUES (%s, %s, %s, %s)",
             (ref, amount, method, day),
         )
-    for source, event_id, event_type, payload, when in EVENTS:
+    events = list(EVENTS)
+    if with_report:
+        for ref, amount, method, day, rzp in REPORT_ORDERS:
+            conn.execute(
+                "INSERT INTO orders (order_ref, amount_paise, method, ordered_on, razorpay_order_id) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (ref, amount, method, day, rzp),
+            )
+        events += REPORT_EVENTS
+        for event_id, event_type, payload in parse_settlement_report_csv(REPORT_CSV).events:
+            events.append(("settlement_report", event_id, event_type, payload, at((12, 12))))
+    for source, event_id, event_type, payload, when in events:
         conn.execute(
             "INSERT INTO raw_events (source, external_event_id, event_type, payload, received_at) "
             "VALUES (%s, %s, %s, %s, %s)",
             (source, event_id, event_type, Jsonb(payload), when),
         )
     worker.run_until_empty(conn)
-    for source, event_id, event_type, payload, when in EVENTS:
+    for source, event_id, event_type, payload, when in events:
         if event_type == "payment.captured":
             pay_id = payload["payload"]["payment"]["entity"]["id"]
             conn.execute("UPDATE payments SET created_at = %s WHERE external_id = %s", (when, pay_id))

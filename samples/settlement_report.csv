@@ -1,0 +1,5 @@
+entity_id,type,debit,credit,amount,fee,tax,settled_at,settlement_id,settlement_utr,order_id,order_receipt
+pay_101,payment,0,485.00,500.00,15.00,0,2026-12-10,setl_900,UTR900ABC,order_AAA101,ORD-101
+pay_102,payment,0,291.00,300.00,9.00,0,2026-12-10,setl_900,UTR900ABC,order_AAA102,ORD-102
+pay_103,payment,0,194.00,200.00,6.00,0,2026-12-10,setl_900,UTR900ABC,order_AAA103,ORD-103
+rfnd_9,refund,50.00,0,50.00,0,0,2026-12-10,setl_900,UTR900ABC,order_AAA102,ORD-102

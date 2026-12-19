@@ -39,7 +39,7 @@ jobs:
 
       - name: Create database tables
         run: |
-          for f in schema.sql schema_phase2.sql schema_phase3.sql schema_phase4.sql schema_phase5.sql; do
+          for f in schema.sql schema_phase2.sql schema_phase3.sql schema_phase4.sql schema_phase5.sql schema_phase5b.sql; do
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
 

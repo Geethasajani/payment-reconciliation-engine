@@ -19,6 +19,7 @@ This project automates the intake, keeps a ledger that can be trusted, and runs 
 | 3. Worker | Turns saved events into ledger entries, with retries and exponential backoff, a dead-letter table, and handling for events that arrive before their parent. | Done |
 | 4. Other sources | Bank statement CSV, COD remittance CSV and cash entry endpoints. Each source is converted into the same event format and flows through the same worker and ledger. | Done |
 | 5. Reconciliation job | Matches orders to payments, settlements and the bank statement, and records every problem found. Safe to run repeatedly. | Done |
+| 5.1 Settlement reports | Imports Razorpay's settlement reconciliation report, so each settlement is tied to the exact payments and refunds it covers. Payouts are matched to the bank statement by UTR. | Done |
 | 6. Dashboard | React view of mismatches and the ledger | Planned |
 
 ## How it works
@@ -54,14 +55,17 @@ Key design decisions:
 | `UNSETTLED_PAYMENT` | A captured payment is in no settlement after a few days |
 | `SETTLEMENT_MISMATCH` | A settlement's payout does not equal its payments minus refunds |
 | `PAYOUT_NOT_IN_BANK` | A settlement was paid, but the bank statement has no matching credit |
+| `PAYOUT_AMOUNT_MISMATCH` | The bank credit for a settlement (found by its UTR) is a different amount |
 
-The job is **idempotent**: running it again does not create duplicates. A problem that disappears (for example, the late payment finally arrives) is marked `resolved` automatically, and a problem someone marked `ignored` stays ignored. Orders are matched to payments by `order_ref` for Razorpay, cash and COD, and by exact amount within a date window for UPI.
+The job is **idempotent**: running it again does not create duplicates. A problem that disappears (for example, the late payment finally arrives) is marked `resolved` automatically, and a problem someone marked `ignored` stays ignored. Orders are matched to payments by `order_ref` for cash and COD. For Razorpay payments the order can be linked three ways: its own `order_ref`, an optional `razorpay_order_id` column in the orders file, or the receipt in a settlement report. UPI payments are matched by exact amount within a date window.
+
+**Settlement reports.** `POST /ingest/settlement-report` takes a Razorpay settlement reconciliation report as CSV (add `?amounts_in=paise` if the amounts are in paise, as in the API). Each settlement becomes one event with its payments, refunds, fees, payout and UTR. If the same settlement also arrives as a webhook, it is posted to the ledger only once, and a disagreement between the two is held back for review instead of being overwritten. Only payment and refund rows are supported so far; a file containing adjustments or transfers is rejected with the line numbers.
 
 Run it with `python reconcile.py`, or call `POST /reconcile` and `GET /mismatches?status=open`.
 
 ## Tests
 
-`pytest` runs 77 tests, including:
+`pytest` runs 99 tests, including:
 
 - unbalanced, float and negative-amount entries are rejected and leave nothing saved
 - the same event replayed 10 times leaves the ledger unchanged
@@ -78,6 +82,10 @@ Run it with `python reconcile.py`, or call `POST /reconcile` and `GET /mismatche
 - a made-up shop with 10 orders produces exactly the 8 expected problems
 - running the reconciliation twice creates no duplicates, and a problem resolves itself once the missing money arrives
 - one UPI credit can only pay one order
+- a settlement report becomes the right ledger entries, fees and settlement records, and uploading it twice changes nothing
+- a webhook and a report for the same settlement are posted once; a report that disagrees with the webhook is held back
+- a payout is matched to the bank statement by UTR even when the wording is unrecognisable, and a different amount is flagged
+- orders are matched through the Razorpay order id and through the report's receipt
 
 A load test with `many_webhooks.py` sends 36 unique events twice, in shuffled order. After the worker finishes, the ledger matches the expected totals to the paisa.
 
@@ -92,6 +100,7 @@ psql -U postgres -d recon -f schema_phase2.sql
 psql -U postgres -d recon -f schema_phase3.sql
 psql -U postgres -d recon -f schema_phase4.sql
 psql -U postgres -d recon -f schema_phase5.sql
+psql -U postgres -d recon -f schema_phase5b.sql
 
 # 2. Install dependencies
 python -m venv venv
@@ -124,7 +133,7 @@ To try the other sources, start the server and run `python upload_samples.py`. I
 
 | File | Purpose |
 |---|---|
-| `schema.sql` to `schema_phase5.sql` | Database tables, applied in order |
+| `schema.sql` to `schema_phase5b.sql` | Database tables, applied in order |
 | `ledger.py` | `post_transaction`: validates, posts and deduplicates ledger entries |
 | `main.py` | FastAPI app and Razorpay webhook endpoint |
 | `adapters.py` | Parses bank and COD CSV files into events (pure functions, no database) |
@@ -140,7 +149,8 @@ To try the other sources, start the server and run `python upload_samples.py`. I
 
 - The `/ingest/*` endpoints have no authentication yet. A real deployment needs an API key or login.
 - Bank statement formats differ by bank. The CSV columns and the narration rules that tell UPI payments from gateway payouts are simple assumptions, and each bank needs its own adapter. Bank debits are skipped for now.
-- Matching a settlement to the payments it covers needs a settlement report that lists payment ids. Razorpay's settlement webhook alone does not, so the project expects `payment_ids` and `refund_ids` in the settlement event.
+- Matching a settlement to the payments it covers needs the settlement report. Razorpay's settlement webhook alone does not list the payments. I built the importer from the field names in Razorpay's documentation and could not check it against a real downloaded file, so column names and units (rupees or paise) may need a small adjustment. The live Settlement Recon API is not called yet because it needs merchant credentials.
+- Settlement reports with adjustments, transfers or disputes are not supported yet.
 - UPI payments are matched to orders by exact amount and date window, one credit per order. Two orders with the same amount close together can be matched the wrong way round, and a customer who pays the wrong amount shows up as a missing payment.
 - Dates use when an event was received, not when the gateway or bank processed it.
 - Refunds that are missing from a settlement are not checked yet.

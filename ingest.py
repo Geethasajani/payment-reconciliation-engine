@@ -6,7 +6,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from adapters import ParseResult, parse_bank_csv, parse_cod_csv, parse_orders_csv
+from adapters import ParseResult, parse_bank_csv, parse_cod_csv, parse_orders_csv, parse_settlement_report_csv
 from ledger import connect
 
 router = APIRouter(prefix="/ingest")
@@ -97,23 +97,23 @@ def store_orders(rows):
     conflicts = []
     with connect() as conn:
         with conn.transaction():
-            for ref, amount, method, day in rows:
+            for ref, amount, method, day, rzp_id in rows:
                 inserted = conn.execute(
                     """
-                    INSERT INTO orders (order_ref, amount_paise, method, ordered_on)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO orders (order_ref, amount_paise, method, ordered_on, razorpay_order_id)
+                    VALUES (%s, %s, %s, %s, %s)
                     ON CONFLICT (order_ref) DO NOTHING
                     RETURNING id
                     """,
-                    (ref, amount, method, day),
+                    (ref, amount, method, day, rzp_id),
                 ).fetchone()
                 if inserted is not None:
                     new += 1
                     continue
                 existing = conn.execute(
-                    "SELECT amount_paise, method, ordered_on FROM orders WHERE order_ref = %s", (ref,)
+                    "SELECT amount_paise, method, ordered_on, razorpay_order_id FROM orders WHERE order_ref = %s", (ref,)
                 ).fetchone()
-                if existing == (amount, method, date_type.fromisoformat(day)):
+                if existing == (amount, method, date_type.fromisoformat(day), rzp_id):
                     duplicate += 1
                 else:
                     conflicts.append(f"{ref}: already exists with different details")
@@ -130,4 +130,14 @@ async def ingest_orders(request: Request):
         new, duplicate = await run_in_threadpool(store_orders, result.events)
     except OrderConflicts as e:
         raise HTTPException(status_code=422, detail={"errors": e.args[0]})
+    return {"new": new, "duplicate": duplicate}
+
+
+@router.post("/settlement-report")
+async def ingest_settlement_report(request: Request, amounts_in: str = "rupees"):
+    if amounts_in not in ("rupees", "paise"):
+        raise HTTPException(status_code=422, detail="amounts_in must be rupees or paise")
+    result = parse_settlement_report_csv(decode_csv(await request.body()), amounts_in)
+    require_clean(result)
+    new, duplicate = await run_in_threadpool(store_events, "settlement_report", result.events)
     return {"new": new, "duplicate": duplicate}

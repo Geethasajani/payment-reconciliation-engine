@@ -12,8 +12,8 @@ if "--yes" not in sys.argv:
     )
 
 conn = connect()
-load_demo(conn)
-print("Demo shop loaded: 10 orders, payments, refunds, settlements, bank, cash and COD data.")
+load_demo(conn, with_report=True)
+print("Demo shop loaded: 12 orders, payments, refunds, settlements (webhook and report), bank, cash and COD data.")
 summary = run_reconciliation(conn, as_of=DEMO_AS_OF)
 print_report(conn, summary)
 print_summary(conn)

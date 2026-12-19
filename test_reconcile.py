@@ -6,7 +6,7 @@ from psycopg.types.json import Jsonb
 
 import worker
 from adapters import parse_orders_csv
-from demo_data import DEMO_AS_OF, EXPECTED_PROBLEMS, at, load_demo, payment
+from demo_data import DEMO_AS_OF, EXPECTED_PROBLEMS, EXPECTED_REPORT_PROBLEMS, at, load_demo, payment
 from ledger import connect, totals
 from main import app
 from reconcile import run_reconciliation
@@ -193,7 +193,7 @@ def test_orders_that_are_fully_paid_and_settled_raise_nothing(conn):
 def test_orders_csv_is_parsed():
     result = parse_orders_csv(ORDER_HEADER + "ORD-1,1499.00,COD,2026-12-01\nORD-2,500,upi,03/12/2026\n")
     assert result.errors == []
-    assert result.events == [("ORD-1", 149900, "cod", "2026-12-01"), ("ORD-2", 50000, "upi", "2026-12-03")]
+    assert result.events == [("ORD-1", 149900, "cod", "2026-12-01", None), ("ORD-2", 50000, "upi", "2026-12-03", None)]
 
 
 def test_orders_csv_errors_are_reported():

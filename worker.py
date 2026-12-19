@@ -1,5 +1,6 @@
 import argparse
 import time
+from datetime import date
 
 from ledger import connect, post_transaction, account_balance
 
@@ -9,7 +10,7 @@ MAX_WAITS = 20
 WAIT_SECONDS = 5
 
 CLAIM_NEXT = """
-    SELECT id, source, external_event_id, event_type, payload, attempts
+    SELECT id, source, external_event_id, event_type, payload, attempts, received_at
     FROM raw_events
     WHERE status IN ('received', 'failed', 'waiting')
       AND next_attempt_at <= now()
@@ -29,7 +30,7 @@ def positive_int(value, name):
     return value
 
 
-def on_payment_captured(conn, key, payload):
+def on_payment_captured(conn, key, payload, received_at):
     payment = payload["payload"]["payment"]["entity"]
     amount = positive_int(payment["amount"], "amount")
     conn.execute(
@@ -46,7 +47,7 @@ def on_payment_captured(conn, key, payload):
     )
 
 
-def on_refund_processed(conn, key, payload):
+def on_refund_processed(conn, key, payload, received_at):
     refund = payload["payload"]["refund"]["entity"]
     amount = positive_int(refund["amount"], "amount")
     payment_id = refund["payment_id"]
@@ -61,20 +62,67 @@ def on_refund_processed(conn, key, payload):
     )
 
 
-def on_settlement_processed(conn, key, payload):
-    settlement = payload["payload"]["settlement"]["entity"]
-    net = positive_int(settlement["amount"], "amount")
-    fees = settlement.get("fees", 0)
+def settlement_date(entity, received_at):
+    settled_on = entity.get("settled_on")
+    return date.fromisoformat(settled_on) if settled_on else received_at.date()
+
+
+def on_settlement_processed(conn, key, payload, received_at):
+    entity = payload["payload"]["settlement"]["entity"]
+    settlement_id = entity["id"]
+    net = positive_int(entity["amount"], "amount")
+    fees = entity.get("fees", 0)
     if isinstance(fees, bool) or not isinstance(fees, int) or fees < 0:
         raise ValueError(f"fees must be zero or more whole paise, got {fees!r}")
-    entries = [("Bank", net, 0)]
-    if fees:
-        entries.append(("Gateway fees", fees, 0))
-    entries.append(("Gateway receivable", 0, net + fees))
-    post_transaction(conn, key, f"Settlement {settlement['id']}", entries)
+    utr = entity.get("utr")
+
+    first = conn.execute(
+        """
+        INSERT INTO settlements (settlement_id, utr, settled_on, net_paise, fees_paise, source)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (settlement_id) DO NOTHING
+        RETURNING id
+        """,
+        (settlement_id, utr, settlement_date(entity, received_at), net, fees, payload.get("event_source", "webhook")),
+    ).fetchone()
+
+    if first is not None:
+        entries = [("Bank", net, 0)]
+        if fees:
+            entries.append(("Gateway fees", fees, 0))
+        entries.append(("Gateway receivable", 0, net + fees))
+        post_transaction(conn, f"settlement:{settlement_id}", f"Settlement {settlement_id}", entries)
+    else:
+        recorded_net, recorded_fees = conn.execute(
+            "SELECT net_paise, fees_paise FROM settlements WHERE settlement_id = %s", (settlement_id,)
+        ).fetchone()
+        if (recorded_net, recorded_fees) != (net, fees):
+            raise ValueError(
+                f"Settlement {settlement_id} was already recorded as net {recorded_net} / fees {recorded_fees}, "
+                f"but this event says net {net} / fees {fees}"
+            )
+        if utr:
+            conn.execute(
+                "UPDATE settlements SET utr = COALESCE(utr, %s) WHERE settlement_id = %s", (utr, settlement_id)
+            )
+
+    for item in entity.get("items") or []:
+        if item["kind"] not in ("payment", "refund"):
+            raise ValueError(f"Unsupported settlement item kind {item['kind']!r}")
+        conn.execute(
+            """
+            INSERT INTO settlement_items
+                (settlement_id, entity_id, kind, amount_paise, credit_paise, debit_paise, order_ref, order_receipt)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (settlement_id, entity_id) DO NOTHING
+            """,
+            (settlement_id, item["entity_id"], item["kind"], item["amount_paise"],
+             item.get("credit_paise", 0), item.get("debit_paise", 0),
+             item.get("order_ref"), item.get("order_receipt")),
+        )
 
 
-def on_cash_received(conn, key, payload):
+def on_cash_received(conn, key, payload, received_at):
     amount = positive_int(payload["amount_paise"], "amount_paise")
     post_transaction(
         conn, key, f"Cash sale {payload['reference']}",
@@ -82,7 +130,7 @@ def on_cash_received(conn, key, payload):
     )
 
 
-def on_upi_received(conn, key, payload):
+def on_upi_received(conn, key, payload, received_at):
     amount = positive_int(payload["amount_paise"], "amount_paise")
     post_transaction(
         conn, key, f"UPI payment {payload['reference']}",
@@ -90,7 +138,7 @@ def on_upi_received(conn, key, payload):
     )
 
 
-def on_cod_remitted(conn, key, payload):
+def on_cod_remitted(conn, key, payload, received_at):
     gross = positive_int(payload["cod_amount_paise"], "cod_amount_paise")
     fee = payload.get("courier_fee_paise", 0)
     if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0 or fee > gross:
@@ -105,7 +153,7 @@ def on_cod_remitted(conn, key, payload):
     post_transaction(conn, key, f"COD remittance {payload['awb']}", entries)
 
 
-def record_only(conn, key, payload):
+def record_only(conn, key, payload, received_at):
     """Kept as evidence for the reconciliation job. Posts nothing to the ledger."""
     return None
 
@@ -143,7 +191,7 @@ def process_one(conn):
         if row is None:
             return False
 
-        raw_id, source, external_id, event_type, payload, attempts = row
+        raw_id, source, external_id, event_type, payload, attempts, received_at = row
         key = f"{source}:{external_id}"
         attempts += 1
 
@@ -151,7 +199,7 @@ def process_one(conn):
             with conn.transaction():
                 handler = HANDLERS.get(event_type)
                 if handler is not None:
-                    handler(conn, key, payload)
+                    handler(conn, key, payload, received_at)
         except WaitingForParent as e:
             if attempts >= MAX_WAITS:
                 mark_dead(conn, raw_id, attempts, f"Parent never arrived: {e}")
